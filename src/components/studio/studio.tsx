@@ -10,7 +10,9 @@ import { DEFAULT_BODY, DEFAULT_OUTFIT, EMPTY_OUTFIT, SAMPLE } from "@/lib/strut/
 import { StrutEngine, type EngineStatus } from "@/lib/strut/engine";
 import { POSE_ORDER } from "@/lib/strut/motion";
 import { load, save } from "@/lib/strut/storage";
-import type { Body, Item, Outfit, PoseName, Slot, StageName, ViewName } from "@/lib/strut/types";
+import type { ClipInfo } from "@/lib/strut/mocap";
+import type { Quality } from "@/lib/strut/post";
+import type { Body, Item, Outfit, PoseId, Slot, StageName, ViewName } from "@/lib/strut/types";
 import { cn } from "@/lib/utils";
 import { BodyPanel } from "./body-panel";
 import { MotionPanel } from "./motion-panel";
@@ -25,6 +27,7 @@ export interface MotionSettings {
   follow: boolean;
   view: ViewName | null;
   stage: StageName;
+  quality: Quality | null;
 }
 
 export function Studio() {
@@ -47,8 +50,9 @@ function StudioInner() {
   const [custom, setCustom] = React.useState<Item[]>([]);
   const [outfit, setOutfit] = React.useState<Outfit>(DEFAULT_OUTFIT);
   const [status, setStatus] = React.useState<EngineStatus>({ mode: "pose", label: "Pose: Contrapposto" });
-  const [pose, setPose] = React.useState<PoseName>("contrapposto");
-  const [motion, setMotion] = React.useState<MotionSettings>({ pace: 1, sway: 1, follow: true, view: "front", stage: "runway" });
+  const [pose, setPose] = React.useState<PoseId>("contrapposto");
+  const [clips, setClips] = React.useState<ClipInfo[]>([]);
+  const [motion, setMotion] = React.useState<MotionSettings>({ pace: 1, sway: 1, follow: true, view: "front", stage: "runway", quality: null });
   const [scanOpen, setScanOpen] = React.useState(false);
   const [capture, setCapture] = React.useState<{ src: HTMLCanvasElement | HTMLImageElement; w: number; h: number; id: number } | null>(null);
 
@@ -80,6 +84,8 @@ function StudioInner() {
       return;
     }
     engine.onStatus = setStatus;
+    engine.onClips = setClips;
+    setMotion((m) => ({ ...m, quality: engine.quality }));
     engineRef.current = engine;
     return () => {
       engine.dispose();
@@ -105,7 +111,8 @@ function StudioInner() {
     e.setSway(motion.sway);
     e.setFollow(motion.follow);
     e.setStage(motion.stage);
-  }, [motion.pace, motion.sway, motion.follow, motion.stage]);
+    if (motion.quality) e.setQuality(motion.quality);
+  }, [motion.pace, motion.sway, motion.follow, motion.stage, motion.quality]);
 
   /* persist */
   React.useEffect(() => {
@@ -128,12 +135,15 @@ function StudioInner() {
   /* actions */
   const strutting = status.mode === "strut";
   const toggleStrut = () => engineRef.current?.setMode(strutting ? "pose" : "strut");
-  const choosePose = (p: PoseName) => {
+  const choosePose = (p: PoseId) => {
     setPose(p);
     engineRef.current?.setPose(p);
   };
   const nextPose = () => {
-    const list: PoseName[] = POSE_ORDER.filter((p) => p !== "spin");
+    const list: PoseId[] = [
+      ...clips.filter((c) => c.kind !== "walk").map((c) => `mocap:${c.id}` as PoseId),
+      ...POSE_ORDER.filter((p) => p !== "spin"),
+    ];
     choosePose(list[(list.indexOf(pose) + 1) % list.length]);
   };
   const setView = (v: ViewName) => {
@@ -237,6 +247,7 @@ function StudioInner() {
                   onToggleStrut={toggleStrut}
                   pose={pose}
                   onPose={choosePose}
+                  clips={clips}
                   motion={motion}
                   setMotion={setMotion}
                   onView={setView}

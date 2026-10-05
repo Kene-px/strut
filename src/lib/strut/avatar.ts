@@ -180,6 +180,35 @@ function std(color: string, roughness = 0.6) {
   return new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness, metalness: 0 });
 }
 
+/** Skin: soft sheen fakes the warm glow of light scattering under the surface */
+function skinMaterial(color: string) {
+  const base = new THREE.Color(color);
+  const glow = base.clone().lerp(new THREE.Color("#ff6a4d"), 0.55);
+  return new THREE.MeshPhysicalMaterial({
+    color: base,
+    roughness: 0.5,
+    metalness: 0,
+    sheen: 0.45,
+    sheenRoughness: 0.45,
+    sheenColor: glow,
+    clearcoat: 0.05,
+    clearcoatRoughness: 0.55,
+    envMapIntensity: 0.8,
+  });
+}
+
+function hairMaterial(color: string, matte: boolean) {
+  const base = new THREE.Color(color);
+  return new THREE.MeshPhysicalMaterial({
+    color: base,
+    roughness: matte ? 0.9 : 0.55,
+    metalness: 0,
+    sheen: matte ? 0.3 : 0.8,
+    sheenRoughness: 0.35,
+    sheenColor: base.clone().lerp(new THREE.Color("#ffffff"), 0.35),
+  });
+}
+
 interface MeshOpts {
   pos?: [number, number, number];
   scale?: [number, number, number];
@@ -223,7 +252,7 @@ export interface Avatar {
 export function buildAvatar(b: Body): Avatar {
   const d = dims(b);
   const H = d.H;
-  const skin = std(b.skin, 0.55);
+  const skin = skinMaterial(b.skin);
   const root = new THREE.Group();
   const j = {} as Record<JointName, THREE.Group>;
   const sph = new THREE.SphereGeometry(1, 36, 24);
@@ -270,7 +299,7 @@ function buildHair(head: THREE.Group, d: Dims, b: Body) {
   if (b.hair === "none") return;
   const r = d.headR;
   const H = d.H;
-  const m = std(b.hairColor, b.hair === "afro" ? 0.95 : 0.7);
+  const m = hairMaterial(b.hairColor, b.hair === "afro");
   const cap = new THREE.SphereGeometry(1, 36, 18, 0, Math.PI * 2, 0, Math.PI * 0.56);
   const capMesh = (scale: [number, number, number], pos: [number, number, number], rx = -0.35) =>
     addMesh(head, cap, m, { pos, scale, rot: [rx, 0, 0] });
@@ -322,10 +351,20 @@ function fabricMaterial(lib: FabricLibrary, item: Item, geo: THREE.BufferGeometr
     map.needsUpdate = true;
     map.repeat.set(Math.max(1, Math.round((2 * Math.PI * R * 0.85) / tile)), Math.max(0.5, L / tile));
   }
-  const mat = new THREE.MeshStandardMaterial({
+  // Fabric: the pattern tile doubles as a bump map for weave texture; sheen gives
+  // cotton and knits their soft edge highlight, satin gets a tighter specular instead.
+  const satin = !!item.sheen;
+  const tint = new THREE.Color(item.color).lerp(new THREE.Color("#ffffff"), 0.4);
+  const mat = new THREE.MeshPhysicalMaterial({
     map,
-    roughness: item.sheen ? 0.38 : item.pattern === "denim" ? 0.92 : 0.8,
+    bumpMap: kind === "print" && item.pattern === "print" ? null : map,
+    bumpScale: item.pattern === "denim" ? 1.2 : 0.6,
+    roughness: satin ? 0.32 : item.pattern === "denim" ? 0.92 : 0.82,
     metalness: 0,
+    sheen: satin ? 0 : item.pattern === "denim" ? 0.25 : 0.6,
+    sheenRoughness: 0.8,
+    sheenColor: tint,
+    specularIntensity: satin ? 1 : 0.4,
     side: THREE.DoubleSide,
   });
   mat.userData.ownsMap = ownsMap;
