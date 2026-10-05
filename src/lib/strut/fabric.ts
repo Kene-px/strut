@@ -111,6 +111,7 @@ export function patternCanvas(item: PatternSpec): HTMLCanvasElement {
 
 const thumbCache = new Map<string, string>();
 export function thumbURL(item: Item): string {
+  if (typeof document === "undefined") return "";
   const key = `${item.id}:${item.color}:${item.pattern}`;
   let u = thumbCache.get(key);
   if (!u) {
