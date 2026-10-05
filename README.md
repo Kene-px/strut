@@ -13,6 +13,16 @@ npm run dev
 
 Open http://localhost:3000. Browsers allow the camera on `localhost` and on any HTTPS site.
 
+### Scanning from your phone while running locally
+
+Phones only allow the camera on `https://` addresses, so start the app with:
+
+```bash
+npm run dev:phone
+```
+
+Then open `https://<your Mac's network address>:3000` on your phone (the address Next.js prints next to "Network") and accept the "not private" warning. The first run creates a local certificate in `certificates/` and may ask for your password. Chrome on Android works reliably this way; Safari on iPhone may still block the camera, so use the deployed Vercel link there.
+
 ## Deploy
 
 Push to GitHub and import the repo on [Vercel](https://vercel.com/new). No environment variables are needed for this version. The two API routes run as Node.js serverless functions.
