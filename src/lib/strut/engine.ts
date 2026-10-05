@@ -1,10 +1,13 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { clamp, lerp } from "@/lib/utils";
-import { buildAvatar, disposeAvatar, dressAvatar, JOINTS, type Avatar } from "./avatar";
+import { buildAvatar, disposeAvatar, dressAvatar, JOINTS, type Avatar, type JointName } from "./avatar";
 import { FabricLibrary } from "./fabric";
-import { END_POSES, POSES, poseFrame, walkFrame, emptyFrame, type PoseFrame } from "./motion";
-import type { Body, Item, Mode, PoseName, Slot, StageName, ViewName } from "./types";
+import { Mocap, type ClipInfo } from "./mocap";
+import { END_POSES, POSES, poseFrame, walkFrame, type PoseFrame } from "./motion";
+import { PostFX, type Quality } from "./post";
+import type { Body, Item, Mode, PoseId, PoseName, Slot, StageName, ViewName } from "./types";
 
 export interface EngineStatus {
   mode: Mode;
@@ -12,12 +15,12 @@ export interface EngineStatus {
 }
 
 const STAGES: Record<StageName, {
-  bg: string; floor: string; runway: string; hemi: number; key: number; keyCol: string;
+  bg: string; floor: string; runway: string; hemi: number; key: number; keyCol: string; env: number;
   rimL: string; rimR: string; fog: [number, number]; edges: boolean; back: string; slit: string; exposure: number;
 }> = {
-  runway: { bg: "#09090b", floor: "#0b0b0d", runway: "#1c1c21", hemi: 1.4, key: 6.5, keyCol: "#fff7ee", rimL: "#9fb4ff", rimR: "#ffd9c2", fog: [9, 22], edges: true, back: "#111114", slit: "#27272a", exposure: 1.0 },
-  studio: { bg: "#3f3f46", floor: "#52525b", runway: "#5c5c66", hemi: 3.0, key: 3.8, keyCol: "#ffffff", rimL: "#e4e4e7", rimR: "#e4e4e7", fog: [10, 30], edges: false, back: "#52525b", slit: "#5c5c66", exposure: 0.95 },
-  golden: { bg: "#1c130d", floor: "#2a1c12", runway: "#3a2718", hemi: 1.7, key: 7.2, keyCol: "#ffb36b", rimL: "#6f7dff", rimR: "#ff8a4c", fog: [8, 24], edges: true, back: "#2a1c12", slit: "#4a2e18", exposure: 1.05 },
+  runway: { bg: "#09090b", floor: "#0b0b0d", runway: "#0d0d10", hemi: 0.7, key: 6.0, keyCol: "#fff4e8", env: 0.35, rimL: "#9fb4ff", rimR: "#ffd9c2", fog: [9, 22], edges: true, back: "#111114", slit: "#27272a", exposure: 1.0 },
+  studio: { bg: "#3f3f46", floor: "#52525b", runway: "#5c5c66", hemi: 1.6, key: 3.4, keyCol: "#ffffff", env: 0.9, rimL: "#e4e4e7", rimR: "#e4e4e7", fog: [10, 30], edges: false, back: "#52525b", slit: "#5c5c66", exposure: 0.95 },
+  golden: { bg: "#1c130d", floor: "#2a1c12", runway: "#3a2718", hemi: 0.9, key: 7.0, keyCol: "#ffb36b", env: 0.4, rimL: "#6f7dff", rimR: "#ff8a4c", fog: [8, 24], edges: true, back: "#2a1c12", slit: "#4a2e18", exposure: 1.05 },
 };
 
 const VIEWS: Record<ViewName, { pos: [number, number, number]; tgt: [number, number, number] }> = {
@@ -34,19 +37,32 @@ const SPEED = 1.15;
 
 type WalkState = "walk" | "pose" | "turn";
 
+interface Target {
+  q: Record<JointName, THREE.Quaternion>;
+  ry: number;
+  y: number;
+  x: number;
+}
+
+const isMocap = (p: PoseId): p is `mocap:${string}` => p.startsWith("mocap:");
+const clipOf = (p: PoseId) => p.slice(6);
+
 export class StrutEngine {
   onStatus?: (s: EngineStatus) => void;
+  onClips?: (clips: ClipInfo[]) => void;
 
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(32, 1, 0.05, 60);
   private controls: OrbitControls;
+  private post: PostFX;
   private fabrics = new FabricLibrary();
+  private mocap = new Mocap();
   private avatar: Avatar | null = null;
   private body: Body | null = null;
   private outfit: Partial<Record<Slot, Item | null>> = {};
   private raf = 0;
-  private clock = new THREE.Clock();
+  private timer = new THREE.Timer();
   private ro: ResizeObserver;
   private disposed = false;
 
@@ -55,31 +71,44 @@ export class StrutEngine {
   private rimL: THREE.DirectionalLight;
   private rimR: THREE.DirectionalLight;
   private floorMat: THREE.MeshStandardMaterial;
-  private runwayMat: THREE.MeshStandardMaterial;
+  private runwayMat: THREE.MeshPhysicalMaterial;
   private backMat: THREE.MeshStandardMaterial;
   private slitMat: THREE.MeshBasicMaterial;
   private edges = new THREE.Group();
 
   private mode: Mode = "pose";
-  private pose: PoseName = "contrapposto";
+  private pose: PoseId = "contrapposto";
   private t = 0;
   private pace = 1;
   private sway = 1;
   private follow = true;
   private spinAngle = 0;
-  private walk = { z: 0, heading: 0, phase: 0, state: "walk" as WalkState, dir: 1, timer: 0, endIdx: 0, endPose: "handhip" as PoseName, from: 0, to: 0 };
-  private cur: PoseFrame = emptyFrame();
+  private walk = { z: 0, heading: 0, phase: 0, state: "walk" as WalkState, dir: 1, timer: 0, endIdx: 0, endPose: "handhip" as PoseId, from: 0, to: 0 };
+  private cur: Target;
+  private tgt: Target;
+  private euler = new THREE.Euler();
   private camAnim: { t: number; fromP: THREE.Vector3; fromT: THREE.Vector3; toP: THREE.Vector3; toT: THREE.Vector3 } | null = null;
 
-  constructor(private canvas: HTMLCanvasElement, private container: HTMLElement) {
-    const r = (this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true }));
+  constructor(private canvas: HTMLCanvasElement, private container: HTMLElement, quality?: Quality) {
+    const r = (this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true, powerPreference: "high-performance" }));
     r.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     r.toneMapping = THREE.ACESFilmicToneMapping;
     r.shadowMap.enabled = true;
-    r.shadowMap.type = THREE.PCFSoftShadowMap;
+    r.shadowMap.type = THREE.PCFShadowMap;
+
+    const mk = (): Target => {
+      const q = {} as Record<JointName, THREE.Quaternion>;
+      for (const n of JOINTS) q[n] = new THREE.Quaternion();
+      return { q, ry: 0, y: 0, x: 0 };
+    };
+    this.cur = mk();
+    this.tgt = mk();
 
     this.scene.background = new THREE.Color("#09090b");
     this.scene.fog = new THREE.Fog("#09090b", 9, 22);
+    const pmrem = new THREE.PMREMGenerator(r);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
     this.camera.position.set(...VIEWS.front.pos);
 
     const c = (this.controls = new OrbitControls(this.camera, canvas));
@@ -91,31 +120,32 @@ export class StrutEngine {
     c.maxPolarAngle = Math.PI * 0.53;
     c.enablePan = false;
 
-    this.hemi = new THREE.HemisphereLight("#c7cbe0", "#1a1a1f", 1.4);
-    this.key = new THREE.DirectionalLight("#fff7ee", 6.5);
+    this.hemi = new THREE.HemisphereLight("#c7cbe0", "#1a1a1f", 0.7);
+    this.key = new THREE.DirectionalLight("#fff4e8", 6.0);
     this.key.castShadow = true;
     this.key.shadow.mapSize.set(2048, 2048);
     this.key.shadow.bias = -0.0004;
     this.key.shadow.normalBias = 0.02;
+    this.key.shadow.radius = 4;
     const sc = this.key.shadow.camera;
     sc.left = -1.6; sc.right = 1.6; sc.top = 2.4; sc.bottom = -0.4; sc.near = 1; sc.far = 14;
     this.rimL = new THREE.DirectionalLight("#9fb4ff", 2.8);
     this.rimL.position.set(-3, 3, -4);
     this.rimR = new THREE.DirectionalLight("#ffd9c2", 1.9);
     this.rimR.position.set(3, 2.5, -3);
-    const fill = new THREE.DirectionalLight("#ffffff", 1.1);
+    const fill = new THREE.DirectionalLight("#ffffff", 0.8);
     fill.position.set(-2, 2, 4);
     this.scene.add(this.hemi, this.key, this.key.target, this.rimL, this.rimR, fill);
 
-    this.floorMat = new THREE.MeshStandardMaterial({ color: "#0b0b0d", roughness: 0.95 });
+    this.floorMat = new THREE.MeshStandardMaterial({ color: "#0b0b0d", roughness: 0.95, envMapIntensity: 0.2 });
     const floor = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), this.floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
-    this.runwayMat = new THREE.MeshStandardMaterial({ color: "#1c1c21", roughness: 0.32, metalness: 0.15 });
+    this.runwayMat = new THREE.MeshPhysicalMaterial({ color: "#0d0d10", roughness: 0.4, metalness: 0, clearcoat: 0.7, clearcoatRoughness: 0.12, envMapIntensity: 0.1 });
     const runway = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.04, 16), this.runwayMat);
     runway.position.set(0, 0.02, -3.2);
     runway.receiveShadow = true;
-    const edgeMat = new THREE.MeshBasicMaterial({ color: "#d4d4d8" });
+    const edgeMat = new THREE.MeshBasicMaterial({ color: "#e4e4e7" });
     const dotGeo = new THREE.SphereGeometry(0.014, 8, 6);
     for (const sx of [-1.1, 1.1]) {
       const e = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.045, 16), edgeMat);
@@ -127,7 +157,7 @@ export class StrutEngine {
         this.edges.add(d);
       }
     }
-    this.backMat = new THREE.MeshStandardMaterial({ color: "#111114", roughness: 0.9 });
+    this.backMat = new THREE.MeshStandardMaterial({ color: "#111114", roughness: 0.9, envMapIntensity: 0.2 });
     const back = new THREE.Mesh(new THREE.PlaneGeometry(9, 5), this.backMat);
     back.position.set(0, 2.5, -11.2);
     this.slitMat = new THREE.MeshBasicMaterial({ color: "#27272a" });
@@ -135,14 +165,27 @@ export class StrutEngine {
     slit.position.set(0, 1.6, -11.18);
     this.scene.add(floor, runway, this.edges, back, slit);
 
+    this.post = new PostFX(r, this.scene, this.camera);
+    this.post.setQuality(quality ?? defaultQuality());
+
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(container);
     this.resize();
     this.setStage("runway");
     this.raf = requestAnimationFrame(this.frame);
+
+    this.mocap.load().then(() => {
+      if (this.disposed) return;
+      this.onClips?.(this.mocap.list());
+      this.emit();
+    });
   }
 
   /* ---------- public API ---------- */
+  get motionCapture() {
+    return this.mocap.ready;
+  }
+
   setBody(b: Body) {
     this.body = b;
     this.rebuild();
@@ -153,7 +196,7 @@ export class StrutEngine {
     if (this.avatar) dressAvatar(this.avatar, this.fabrics, outfit);
   }
 
-  setPose(p: PoseName) {
+  setPose(p: PoseId) {
     this.pose = p;
     this.setMode("pose");
   }
@@ -162,13 +205,13 @@ export class StrutEngine {
     const w = this.walk;
     if (mode === "strut" && this.mode !== "strut") {
       const z = this.avatar ? this.avatar.root.position.z : 0;
-      this.cur.ry = Math.atan2(Math.sin(this.cur.ry), Math.cos(this.cur.ry));
+      this.cur.ry = wrap(this.cur.ry);
       Object.assign(w, { z, phase: 0, timer: 0, heading: this.cur.ry, from: this.cur.ry });
       if (z > -0.5) Object.assign(w, { state: "turn", to: Math.PI, dir: -1 });
       else Object.assign(w, { state: "walk", dir: 1, heading: 0 });
     }
     if (mode !== "strut" && this.mode === "strut") {
-      this.cur.ry = Math.atan2(Math.sin(this.cur.ry), Math.cos(this.cur.ry));
+      this.cur.ry = wrap(this.cur.ry);
       this.spinAngle = 0;
     }
     this.mode = mode;
@@ -178,6 +221,8 @@ export class StrutEngine {
   setPace(v: number) { this.pace = clamp(v, 0.4, 2); }
   setSway(v: number) { this.sway = clamp(v, 0, 2); }
   setFollow(v: boolean) { this.follow = v; }
+  setQuality(q: Quality) { this.post.setQuality(q); }
+  get quality(): Quality { return this.post.quality; }
 
   setView(name: ViewName) {
     const v = VIEWS[name];
@@ -198,6 +243,7 @@ export class StrutEngine {
     fog.color.set(s.bg);
     fog.near = s.fog[0];
     fog.far = s.fog[1];
+    this.scene.environmentIntensity = s.env;
     this.floorMat.color.set(s.floor);
     this.runwayMat.color.set(s.runway);
     this.hemi.intensity = s.hemi;
@@ -213,7 +259,7 @@ export class StrutEngine {
 
   /** PNG data URL of the current frame */
   snapshot(): string {
-    this.renderer.render(this.scene, this.camera);
+    this.post.render(0);
     return this.canvas.toDataURL("image/png");
   }
 
@@ -222,8 +268,10 @@ export class StrutEngine {
     cancelAnimationFrame(this.raf);
     this.ro.disconnect();
     this.controls.dispose();
+    this.post.dispose();
     if (this.avatar) disposeAvatar(this.avatar);
     this.fabrics.dispose();
+    this.scene.environment?.dispose();
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
       if (m.isMesh) {
@@ -235,11 +283,16 @@ export class StrutEngine {
   }
 
   /* ---------- internals ---------- */
+  private poseLabel(p: PoseId): string {
+    if (isMocap(p)) return this.mocap.list().find((c) => c.id === clipOf(p))?.label ?? "Motion capture";
+    return POSES[p as PoseName].label;
+  }
+
   private emit() {
     if (!this.onStatus) return;
     let label: string;
-    if (this.mode === "strut") label = this.walk.state === "pose" ? `Strut · ${POSES[this.walk.endPose].label}` : "Strutting";
-    else label = `Pose: ${POSES[this.pose].label}`;
+    if (this.mode === "strut") label = this.walk.state === "pose" ? `Strut · ${this.poseLabel(this.walk.endPose)}` : "Strutting";
+    else label = `Pose: ${this.poseLabel(this.pose)}`;
     this.onStatus({ mode: this.mode, label });
   }
 
@@ -262,25 +315,61 @@ export class StrutEngine {
     const w = Math.max(1, r.width);
     const h = Math.max(1, r.height);
     this.renderer.setSize(w, h, false);
+    this.post.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.fov = w / h < 0.8 ? 40 : 32;
     this.camera.updateProjectionMatrix();
   }
 
-  private stepStrut(dt: number): { tgt: PoseFrame; k: number } {
+  private hipScale() {
+    return this.avatar ? this.avatar.d.legLen / this.mocap.sourceHipHeight : 0.01;
+  }
+
+  /** Writes a procedural pose into the target */
+  private fromFrame(f: PoseFrame) {
+    for (const n of JOINTS) {
+      const r = f.j[n];
+      this.tgt.q[n].setFromEuler(this.euler.set(r[0], r[1], r[2]));
+    }
+    this.tgt.ry = f.ry;
+    this.tgt.y = f.y;
+    this.tgt.x = f.x;
+  }
+
+  /** Plays a clip and writes its retargeted pose into the target. False if unavailable. */
+  private fromClip(id: string | null, dt: number, timeScale = 1): boolean {
+    if (!id || !this.mocap.play(id)) return false;
+    this.mocap.update(dt, timeScale);
+    const s = this.mocap.sample(this.hipScale());
+    for (const n of JOINTS) this.tgt.q[n].copy(s.q[n]);
+    this.tgt.ry = 0;
+    this.tgt.y = s.y;
+    this.tgt.x = s.x;
+    return true;
+  }
+
+  private stepStrut(dt: number): number {
     const w = this.walk;
-    const v = SPEED * this.pace;
+    const walkClip = this.mocap.first("walk");
+    const clipSpeed = walkClip ? this.mocap.speed(walkClip) * this.hipScale() : 0;
+    const v = (clipSpeed > 0.3 ? clipSpeed : SPEED) * this.pace;
     const freq = v / 1.45;
-    let tgt: PoseFrame;
+    let k = 14;
     if (w.state === "walk") {
       w.phase += dt * freq * Math.PI * 2;
       w.z += w.dir * v * dt;
-      tgt = walkFrame(w.phase, 1, this.sway);
+      if (this.fromClip(walkClip, dt, this.pace)) {
+        // sway slider scales the clip's own hip movement
+        this.tgt.x *= this.sway;
+        k = 22;
+      } else this.fromFrame(walkFrame(w.phase, 1, this.sway));
       if (w.dir > 0 && w.z >= FRONT_Z) {
         w.z = FRONT_Z;
         w.state = "pose";
         w.timer = 0;
-        w.endPose = END_POSES[w.endIdx++ % END_POSES.length];
+        const clips = this.mocap.ofKind("pose").map((id) => `mocap:${id}` as PoseId);
+        const list: PoseId[] = clips.length ? clips : END_POSES;
+        w.endPose = list[w.endIdx++ % list.length];
         this.emit();
       }
       if (w.dir < 0 && w.z <= BACK_Z) {
@@ -289,8 +378,13 @@ export class StrutEngine {
       }
     } else if (w.state === "pose") {
       w.timer += dt;
-      tgt = poseFrame(w.endPose, this.t);
-      if (w.timer > 2.4 / Math.sqrt(this.pace)) {
+      if (isMocap(w.endPose) && this.fromClip(clipOf(w.endPose), dt)) k = 10;
+      else {
+        this.mocap.stop();
+        this.fromFrame(poseFrame(isMocap(w.endPose) ? "relaxed" : (w.endPose as PoseName), this.t));
+        k = 7;
+      }
+      if (w.timer > 2.6 / Math.sqrt(this.pace)) {
         Object.assign(w, { state: "turn", timer: 0, from: w.heading, to: w.heading + Math.PI });
         this.emit();
       }
@@ -300,60 +394,58 @@ export class StrutEngine {
       const e = f < 0.5 ? 2 * f * f : 1 - Math.pow(-2 * f + 2, 2) / 2;
       w.heading = lerp(w.from, w.to, e);
       w.phase += dt * freq * Math.PI * 2;
-      tgt = walkFrame(w.phase, 0.45, this.sway * 0.6);
+      if (this.fromClip(walkClip, dt, this.pace * 0.8)) {
+        this.tgt.x *= this.sway * 0.5;
+        k = 18;
+      } else this.fromFrame(walkFrame(w.phase, 0.45, this.sway * 0.6));
       if (f >= 1) {
         w.heading = w.to % (Math.PI * 2);
         w.state = "walk";
         w.dir = Math.cos(w.heading) > 0 ? 1 : -1;
       }
     }
-    tgt.ry += w.heading;
-    return { tgt, k: w.state === "pose" ? 7 : 14 };
+    this.tgt.ry += w.heading;
+    return k;
   }
 
   private applyRig() {
     const av = this.avatar;
     if (!av) return;
-    for (const n of JOINTS) {
-      const r = this.cur.j[n];
-      av.j[n].rotation.set(r[0], r[1], r[2]);
-    }
+    for (const n of JOINTS) av.j[n].quaternion.copy(this.cur.q[n]);
     av.j.hips.position.y = av.d.legLen + this.cur.y;
     av.root.position.x = this.cur.x;
     av.root.rotation.y = this.cur.ry;
   }
 
-  private frame = () => {
+  private frame = (now?: number) => {
     if (this.disposed) return;
-    const dt = Math.min(this.clock.getDelta(), 0.05);
+    this.timer.update(now);
+    const dt = Math.min(this.timer.getDelta(), 0.05);
     this.t += dt;
-    let tgt: PoseFrame;
     let k = 6;
-    if (this.mode === "strut") ({ tgt, k } = this.stepStrut(dt));
+    if (this.mode === "strut") k = this.stepStrut(dt);
+    else if (isMocap(this.pose) && this.fromClip(clipOf(this.pose), dt)) k = 12;
     else {
-      tgt = poseFrame(this.pose, this.t);
-      if (POSES[this.pose].spin) {
+      if (this.mocap.playing) this.mocap.stop();
+      const name: PoseName = isMocap(this.pose) ? "relaxed" : this.pose;
+      this.fromFrame(poseFrame(name, this.t));
+      if (POSES[name].spin) {
         this.spinAngle += dt * 0.9;
-        tgt.ry += this.spinAngle;
+        this.tgt.ry += this.spinAngle;
       } else if (this.spinAngle) {
-        this.spinAngle = Math.atan2(Math.sin(this.spinAngle), Math.cos(this.spinAngle)) * Math.exp(-dt * 4);
+        this.spinAngle = wrap(this.spinAngle) * Math.exp(-dt * 4);
         if (Math.abs(this.spinAngle) < 0.002) this.spinAngle = 0;
-        tgt.ry += this.spinAngle;
+        this.tgt.ry += this.spinAngle;
       }
     }
     const a = 1 - Math.exp(-dt * k);
     const cur = this.cur;
-    for (const n of JOINTS) {
-      const c = cur.j[n], t = tgt.j[n];
-      c[0] = lerp(c[0], t[0], a);
-      c[1] = lerp(c[1], t[1], a);
-      c[2] = lerp(c[2], t[2], a);
-    }
-    let dy = tgt.ry - cur.ry;
-    if (this.mode !== "strut") dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+    for (const n of JOINTS) cur.q[n].slerp(this.tgt.q[n], a);
+    let dy = this.tgt.ry - cur.ry;
+    if (this.mode !== "strut") dy = wrap(dy);
     cur.ry += dy * (this.mode === "strut" ? 1 - Math.exp(-dt * 20) : a);
-    cur.y = lerp(cur.y, tgt.y, a);
-    cur.x = lerp(cur.x, tgt.x, a);
+    cur.y = lerp(cur.y, this.tgt.y, a);
+    cur.x = lerp(cur.x, this.tgt.x, a);
 
     const av = this.avatar;
     if (av) {
@@ -382,7 +474,16 @@ export class StrutEngine {
       if (ca.t >= 1) this.camAnim = null;
     }
     this.controls.update();
-    this.renderer.render(this.scene, this.camera);
+    if (av) this.post.setFocus(this.camera.position.distanceTo(new THREE.Vector3(av.root.position.x, 1.2, av.root.position.z)));
+    this.post.render(dt);
     this.raf = requestAnimationFrame(this.frame);
   };
+}
+
+const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+
+function defaultQuality(): Quality {
+  if (typeof window === "undefined") return "balanced";
+  const coarse = window.matchMedia?.("(pointer: coarse)").matches;
+  return coarse || window.innerWidth < 900 ? "balanced" : "photo";
 }

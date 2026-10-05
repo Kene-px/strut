@@ -51,6 +51,8 @@ export interface Body {
 }
 
 export type PoseName = "relaxed" | "contrapposto" | "handhip" | "power" | "over" | "wave" | "spin";
+/** A built-in pose, or a motion-capture clip as `mocap:<clip id>` */
+export type PoseId = PoseName | `mocap:${string}`;
 export type ViewName = "front" | "three" | "side" | "back" | "low";
 export type StageName = "runway" | "studio" | "golden";
 export type Mode = "pose" | "strut";
